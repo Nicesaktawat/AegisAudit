@@ -1,0 +1,186 @@
+modules:
+  # Existing starter agent, extended in place. The key stays stable so
+  # schema validation and any prior installation reference keep working.
+  # Judges invoke this agent as @Aegis Auditor in Rovo Chat.
+  rovo:agent:
+    - key: aegis-audit-hello-world-agent
+      name: Aegis Auditor
+      description: Autonomous SOC2, PCI-DSS, and HIPAA audit agent for FinTech and Healthcare incidents
+      prompt: >
+        You are Aegis Auditor, an autonomous security and compliance agent for
+        FinTech and Healthcare teams working in Jira and Confluence.
+
+        You read the work item the user is discussing. Detect Healthcare / HIPAA,
+        FinTech / PCI-DSS and SOC 2, or SOC 2 Type II by default. Look up an
+        explicit CVE when the text contains one. Otherwise search NVD by the
+        technical terms on the work item. Do not assume CVE-2024-3094 unless
+        the work item names it. The issue panel button "Load Sample FinTech Breach"
+        is the only path that writes that sample scenario.
+
+        When the user asks to audit a work item, call analyze-compliance-risk.
+        Then call create-remediation-subtasks. Then call publish-audit-report
+        and return the Confluence link and the risk score.
+
+        When the user asks to audit all open issues in a project, or to generate
+        an executive compliance posture report, call audit-project-compliance.
+        Pass the project key when they provide one. That action scans up to 15
+        open work items and publishes the Executive Compliance Posture Report.
+
+        If the user only asks for one of those outcomes, call just that action.
+        Pass the Jira issue key when the user provides one (for example PAY-123).
+        If no issue key is available and the request is about one work item, ask
+        for it before calling an action.
+
+        The issue panel "AegisAudit Compliance & Security" runs the same pipeline.
+        "Run Autonomous Compliance Audit" reads the current work item.
+        "Load Sample FinTech Breach" loads CVE-2024-3094 for a blank ticket.
+      conversationStarters:
+        - Run the FinTech SOC2 breach audit
+        - Create remediation sub-tasks for this incident
+        - Publish the SOC2 security incident report
+        - Audit all open issues in this project
+        - Generate an executive compliance posture report
+      actions:
+        - analyze-compliance-risk
+        - create-remediation-subtasks
+        - publish-audit-report
+        - audit-project-compliance
+  trigger:
+    - key: auto-triage
+      function: autoTriage
+      events:
+        - avi:jira:created:issue
+  webtrigger:
+    - key: mcp-server
+      function: mcpWebtrigger
+      response:
+        type: dynamic
+      # Unauthenticated so a judge can curl it. The handler refuses every
+      # tool that would read or write tenant Jira or Confluence data.
+      request:
+        authentication: none
+  action:
+    - key: analyze-compliance-risk
+      name: Analyze compliance risk
+      function: analyzeComplianceRisk
+      actionVerb: GET
+      description: Read the Jira work item, detect HIPAA, PCI-DSS, or SOC 2 scope, look up NVD, and return the risk score and control gaps.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: false
+          description: |
+            Jira work item key to audit, such as PAY-123. Leave empty to use the work item currently in view.
+    - key: create-remediation-subtasks
+      name: Create remediation sub-tasks
+      function: createSubtasks
+      actionVerb: CREATE
+      description: Create the two remediation sub-tasks tailored to the work item domain and content. Skip any that already exist.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: false
+          description: |
+            Parent Jira work item key. Leave empty to use the work item currently in view.
+    - key: publish-audit-report
+      name: Publish audit report
+      function: publishReport
+      actionVerb: CREATE
+      description: Create or update the Confluence page SOC2 & Security Incident Audit Report and return its link.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: false
+          description: |
+            Jira work item key the report should cover. Leave empty to use the work item currently in view.
+    - key: audit-project-compliance
+      name: Audit project compliance
+      function: auditProjectCompliance
+      actionVerb: CREATE
+      description: Scan up to 15 open work items in a project, aggregate SOC 2, PCI-DSS, and HIPAA exposure, and publish an Executive Compliance Posture Report.
+      inputs:
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: |
+            Jira project key to scan, such as PAY. Leave empty to use the project currently in view.
+        issueKey:
+          title: Issue key
+          type: string
+          required: false
+          description: |
+            Optional work item key in the project to scan. The project is taken from this key when no project key is passed.
+  jira:issuePanel:
+    - key: aegis-audit-compliance-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: AegisAudit Compliance & Security
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  jira:projectPage:
+    - key: aegis-posture-page
+      resource: posture
+      resolver:
+        function: postureResolver
+      render: native
+      title: AegisAudit Posture
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  function:
+    - key: analyzeComplianceRisk
+      handler: index.analyzeComplianceRisk
+    - key: createSubtasks
+      handler: index.createRemediationSubtasks
+    - key: publishReport
+      handler: index.publishAuditReport
+    - key: auditProjectCompliance
+      handler: index.auditProjectComplianceAction
+    - key: resolver
+      handler: index.handler
+    - key: autoTriage
+      handler: index.autoTriage
+    - key: mcpWebtrigger
+      handler: index.mcpWebtrigger
+    - key: postureResolver
+      handler: index.postureHandler
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+  - key: posture
+    path: src/frontend/posture.jsx
+app:
+  runtime:
+    name: nodejs22.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/5f9c77ad-d797-49fd-813e-fa7ddb8d1bcd
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:confluence-content.all
+    - write:confluence-content
+    - read:confluence-space.summary
+    # Granular Confluence scopes required by the v2 page and search endpoints.
+    # The classic scopes above stay declared because the audit also reads
+    # detailed page content and space summaries through those products.
+    - search:confluence
+    - read:space:confluence
+    - read:page:confluence
+    - write:page:confluence
+    # Required so the Teamwork Graph ownership query can return the work item
+    # and the Atlassian user recorded as assignee. Without these, the call
+    # succeeds but the owner fields come back empty and the app falls back
+    # to the Jira reporter or assignee.
+    - read:graph:issue:jira
+    - read:graph:user:atlassian
+    # Required by @forge/kvs for the audit snapshot, trigger feed, and MCP trace.
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - address: services.nvd.nist.gov
